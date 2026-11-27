@@ -15,6 +15,7 @@
 :root{color-scheme:light dark;--bg:light-dark(#f4f1ea,#15171c);--panel:light-dark(#ffffff,#1e2128);--ink:light-dark(#1b1d22,#ece8df);--mute:light-dark(#6b6a66,#8f8c86);--ch:light-dark(#d2481b,#ff8a5c);--hi:light-dark(#fff3c4,#2c2a1f);--line:light-dark(#ddd8cc,#2d3039);--acc:light-dark(#1b6b5a,#4fc3a1)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Outfit,system-ui,sans-serif;overflow:hidden}
 button,input,textarea,select{font:inherit;color:inherit}
@@ -73,8 +74,8 @@ textarea{min-height:260px;font-family:"JetBrains Mono",monospace;font-size:14px;
   <h1>Cifra no tempo</h1>
   <p class="sub">Cole o link da música e a cifra. Dê play e a cifra desce sozinha no tempo da música. Se ela sair do tempo, um toque na linha certa ajusta.</p>
   <div>
-   <label for="fTitle">Nome da música</label>
-   <input type="text" id="fTitle" placeholder="Ex.: Minha música preferida">
+   <label for="fTitle">Artista e nome da música</label>
+   <input type="text" id="fTitle" placeholder="Artista – música (ajuda a achar o tempo certo)">
   </div>
   <div>
    <label for="fUrl">Link do YouTube</label>
@@ -106,9 +107,11 @@ textarea{min-height:260px;font-family:"JetBrains Mono",monospace;font-size:14px;
  <div id="bar2">
   <div class="row" style="flex-wrap:nowrap">
    <button id="playBtn" class="pri" style="flex:none;min-width:72px;font-size:20px">▶</button>
-   <div id="modeHelp" style="flex:1;text-align:left">A cifra desce sozinha no tempo da música. Se adiantar ou atrasar, toque na linha que está sendo cantada: dali pra frente ela se ajusta.</div>
+   <div id="modeHelp" style="flex:1;text-align:left">Carregando…</div>
   </div>
+  <form id="findRow" class="row" hidden style="flex-wrap:nowrap"><input type="text" id="findQ" placeholder="Artista e nome da música" style="flex:1"><button class="pri">Buscar</button></form>
   <div class="tools">
+   <button id="findBtn">Buscar música</button>
    <button id="undoBtn">Desfazer ajuste</button>
    <button id="clearBtn">Zerar ajustes</button>
    <span class="lab">Velocidade</span><button data-r=".5">0,5×</button><button data-r=".75">0,75×</button><button data-r="1" class="on">1×</button>
@@ -183,7 +186,7 @@ function chordLine(c,s){
 }
 
 /* ---------- estado ---------- */
-let S=null,units=[],els=[],P=null,follow=0,curIdx=-1,eff=null,W=[],hist=[],lastT=-1;
+let S=null,units=[],els=[],P=null,follow=0,curIdx=-1,eff=null,W=[],hist=[],lastT=-1,curRate=1,tBase=-1,tPerf=0;
 
 function save(){if(!S)return;const db=load();db[S.id]=S;store(db)}
 function weights(){
@@ -194,20 +197,87 @@ function weights(){
     return L?1.2+L/22:.5+C*1.2;
   });
 }
-/* tempos estimados: espalha as linhas pela duração da música, usando os ajustes como âncoras */
+
+/* ---------- letra sincronizada (LRCLIB) ---------- */
+const norm=s=>String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z0-9 ]+/g,' ').replace(/\s+/g,' ').trim();
+const grams=s=>{s=norm(s).replace(/ /g,'');const g=new Set();for(let i=0;i<s.length-1;i++)g.add(s.slice(i,i+2));return g};
+function sim(A,B){if(!A.size||!B.size)return 0;let n=0;for(const x of A)if(B.has(x))n++;return Math.max(2*n/(A.size+B.size),.9*n/Math.min(A.size,B.size)*(Math.min(A.size,B.size)>=6?1:.6))}
+function parseLRC(t){
+  const out=[];
+  for(const line of String(t||'').split('\n')){
+    const ms=[...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];const txt=line.replace(/\[[^\]]*\]/g,'').trim();
+    if(!txt)continue;for(const m of ms)out.push({t:+m[1]*60+(+m[2]),g:grams(txt)});
+  }
+  return out.sort((a,b)=>a.t-b.t);
+}
+function alignLRC(L){
+  const res=Array(units.length).fill(null);let j=0,hits=0;
+  units.forEach((u,i)=>{
+    const txt=u.lines.filter(l=>l.type==='lyric').map(l=>l.text).join(' ');
+    if(norm(txt).length<4)return;
+    const G=grams(txt);let best=-1,bs=0;
+    for(let k=j;k<Math.min(L.length,j+10);k++){const sc=sim(G,L[k].g)-(k-j)*.02;if(sc>bs){bs=sc;best=k}}
+    if(best>=0&&bs>=.5){res[i]=L[best].t;j=best+1;hits++}
+  });
+  return{res,hits};
+}
+const cleanTitle=t=>String(t||'').replace(/\(.*?\)|\[.*?\]|【.*?】/g,' ').replace(/\b(official|oficial|music|video|vídeo|clipe|lyric|lyrics|letra|legendado|tradução|audio|áudio|hd|4k|remaster(ed)?|ao vivo|live)\b/gi,' ').replace(/[|•"]/g,' ').replace(/\s+/g,' ').trim();
+async function lrcSearch(q){
+  if(!q)return[];
+  try{const r=await fetch('https://lrclib.net/api/search?q='+encodeURIComponent(q));if(!r.ok)return[];return(await r.json()).filter(x=>x&&x.syncedLyrics)}catch(e){return[]}
+}
+function setStatus(m){$('#modeHelp').textContent=m}
+async function autoSync(manual){
+  if(!S)return;
+  const vd=P&&P.info?P.info():{};
+  const qs=[];
+  if(manual)qs.push(manual);
+  else{if(S.title&&S.title!=='Sem nome')qs.push(cleanTitle(S.title));if(vd.title){qs.push(cleanTitle(vd.title));if(vd.author)qs.push(cleanTitle(vd.author.replace(/\s*-\s*topic$/i,'')+' '+vd.title))}}
+  setStatus('Procurando o tempo de cada verso da música…');
+  const D=P&&P.duration?P.duration():0;let best=null;
+  for(const q of [...new Set(qs)].filter(Boolean)){
+    const list=await lrcSearch(q);
+    for(const c of list.slice(0,8)){
+      const a=alignLRC(parseLRC(c.syncedLyrics));
+      const score=a.hits-(D?Math.abs(c.duration-D)/30:0);
+      if(a.hits>=2&&(!best||score>best.score))best={score,a,c};
+    }
+    if(best&&best.a.hits>=4)break;
+  }
+  if(best){
+    S.lrc=best.a.res;S.lrcInfo=best.c.artistName+' – '+best.c.trackName;S.off=S.off||0;save();eff=null;curIdx=-2;
+    setStatus('Tempo real encontrado: '+S.lrcInfo+' ('+best.a.hits+' linhas). Se estiver adiantado ou atrasado, toque na linha que está sendo cantada.');
+  }else{
+    if(!S.lrc)setStatus('Não achei o tempo real desta música, então estou estimando. Toque na linha que está sendo cantada para ajustar, ou use "Buscar música" com artista e nome.');
+    else setStatus('Usando o tempo salvo: '+S.lrcInfo+'.');
+  }
+}
+
+/* tempos de cada linha: letra sincronizada + seus ajustes; o resto é distribuído pelo tamanho */
 function computeEff(){
   const D=P&&P.duration?P.duration():0;if(!(D>0))return false;
   const n=units.length;eff=Array(n+1).fill(0);
-  const A=[];S.times.forEach((t,i)=>{if(t!=null)A.push([i,t])});
-  if(!A.length||A[0][0]!==0)A.unshift([0,0]);
-  const last=A[A.length-1];A.push([n,Math.max(last[1]+(n-last[0])*2,D*.97)]);
+  const raw=[];
+  for(let i=0;i<n;i++){
+    if(S.times[i]!=null)raw.push([i,S.times[i],1]);
+    else if(S.lrc&&S.lrc[i]!=null)raw.push([i,S.lrc[i]+(S.off||0),0]);
+  }
+  const A=[];
+  for(const x of raw){
+    while(A.length&&A[A.length-1][1]>=x[1]&&x[2]&&!A[A.length-1][2])A.pop();
+    if(A.length&&A[A.length-1][1]>=x[1])continue;
+    A.push(x);
+  }
+  if(!A.length||A[0][0]!==0)A.unshift([0,0,0]);
+  const last=A[A.length-1];A.push([n,Math.max(last[1]+(n-last[0])*2,D*.97),0]);
   for(let p=0;p<A.length-1;p++){
     const[a,ta]=A[p];let[b,tb]=A[p+1];if(tb<=ta)tb=ta+(b-a)*2;
     let tot=0;for(let k=a;k<b;k++)tot+=W[k];
     let acc=0;for(let k=a;k<b;k++){eff[k]=ta+(tb-ta)*acc/(tot||1);acc+=W[k]}
     eff[b]=tb;
   }
-  els.forEach((e,i)=>{const fix=S.times[i]!=null;e.classList.toggle('fix',fix);e.querySelector('.tm').textContent=(fix?'• ':'~')+fmt(eff[i])});
+  const isA=new Set(A.map(x=>x[0]));
+  els.forEach((e,i)=>{e.classList.toggle('fix',isA.has(i)&&i<n&&(S.times[i]!=null||(S.lrc&&S.lrc[i]!=null)));e.querySelector('.tm').textContent=(e.classList.contains('fix')?'• ':'~')+fmt(eff[i])});
   return true;
 }
 function render(){
@@ -237,38 +307,51 @@ function loadYT(){
 }
 async function makePlayer(){
   const aud=$('#aud');aud.pause();aud.hidden=true;$('#ytbox').hidden=true;
-  if(P&&P.destroy)P.destroy();P=null;
+  if(P&&P.destroy)try{P.destroy()}catch(e){}
+  P=null;
   if(S.kind==='yt'){
     $('#ytbox').hidden=false;$('#ytbox').innerHTML='<div id="yt"></div>';
     await loadYT();
-    let yt;
-    await new Promise(res=>{yt=new YT.Player('yt',{videoId:S.src,playerVars:{playsinline:1,rel:0,modestbranding:1},events:{onReady:res,onStateChange:updPlay}})});
-    P={time:()=>yt.getCurrentTime?yt.getCurrentTime():0,duration:()=>yt.getDuration?yt.getDuration():0,playing:()=>yt.getPlayerState&&yt.getPlayerState()===1,
-       play:()=>yt.playVideo(),pause:()=>yt.pauseVideo(),seek:t=>yt.seekTo(Math.max(0,t),true),rate:r=>yt.setPlaybackRate(r),destroy:()=>yt.destroy()};
+    let yt,ok=false;
+    await new Promise(res=>{
+      yt=new YT.Player('yt',{videoId:S.src,playerVars:{playsinline:1,rel:0,modestbranding:1,origin:location.origin},events:{onReady:()=>{ok=true;res()},onStateChange:updPlay}});
+      setTimeout(res,8000);
+    });
+    if(!ok)toast(location.protocol==='file:'?'Abra pelo link do site (GitHub Pages). Aberto como arquivo, o YouTube não informa o tempo da música.':'O YouTube demorou para responder. Se a cifra não descer, recarregue a página.');
+    P={time:()=>yt.getCurrentTime?yt.getCurrentTime()||0:0,duration:()=>yt.getDuration?yt.getDuration()||0:0,playing:()=>!!(yt.getPlayerState&&yt.getPlayerState()===1),
+       play:()=>yt.playVideo&&yt.playVideo(),pause:()=>yt.pauseVideo&&yt.pauseVideo(),seek:t=>yt.seekTo&&yt.seekTo(Math.max(0,t),true),rate:r=>yt.setPlaybackRate&&yt.setPlaybackRate(r),
+       info:()=>{try{return yt.getVideoData()}catch(e){return{}}},destroy:()=>yt.destroy()};
   }else if(S.kind==='file'&&fileURL){
     aud.src=fileURL;aud.hidden=false;
     aud.onplay=aud.onpause=updPlay;
-    P={time:()=>aud.currentTime,duration:()=>isFinite(aud.duration)?aud.duration:0,playing:()=>!aud.paused,play:()=>aud.play().catch(()=>{}),pause:()=>aud.pause(),seek:t=>{aud.currentTime=Math.max(0,t)},rate:r=>{aud.playbackRate=r}};
+    await new Promise(res=>{if(aud.readyState>=1)return res();aud.onloadedmetadata=res;setTimeout(res,4000)});
+    P={time:()=>aud.currentTime,duration:()=>isFinite(aud.duration)?aud.duration:0,playing:()=>!aud.paused,play:()=>aud.play().catch(()=>{}),pause:()=>aud.pause(),seek:t=>{aud.currentTime=Math.max(0,t)},rate:r=>{aud.playbackRate=r},info:()=>({title:S.title})};
   }else{
     toast('Escolha de novo o arquivo de áudio desta música.');
   }
 }
 let fileURL=null;
 function updPlay(){$('#playBtn').textContent=P&&P.playing()?'❚❚':'▶'}
+/* o YouTube atualiza o tempo aos pulinhos; aqui ele é suavizado */
+function nowTime(){
+  const r=P.time(),p=performance.now();
+  if(r!==tBase){tBase=r;tPerf=p}
+  return P.playing()?tBase+Math.min(1,(p-tPerf)/1000*curRate):r;
+}
 
 /* ---------- loop de rolagem ---------- */
 function tick(){
   requestAnimationFrame(tick);
   if(!P||!els.length||!$('#stage').classList.contains('show'))return;
   if(!eff&&!computeEff())return;
-  const raw=P.time(),now=raw+S.lead,n=units.length;
+  const raw=nowTime(),now=raw+S.lead,n=units.length;
   let i=-1;for(let k=0;k<n;k++)if(eff[k]<=now)i=k;
   if(i!==curIdx){
     els.forEach((e,k)=>{e.classList.toggle('cur',k===i);e.classList.toggle('done',i>=0&&k<i)});
     curIdx=i;
   }
   const moved=Math.abs(raw-lastT)>.01;lastT=raw;
-  if(!moved||Date.now()<follow)return;
+  if((!moved&&!P.playing())||Date.now()<follow)return;
   const sh=$('#sheet');let y=els[0].offsetTop;
   if(i>=0){
     y=els[i].offsetTop;
@@ -282,17 +365,21 @@ requestAnimationFrame(tick);
 
 /* ---------- abrir ---------- */
 async function open(song){
-  S=Object.assign({tr:0,size:16,lead:.4,rate:1},song);
+  S=Object.assign({tr:0,size:16,lead:.4,rate:1,off:0},song);
   units=parse(S.text);weights();hist=[];
   if(!S.times||S.times.length!==units.length)S.times=Array(units.length).fill(null);
+  if(S.lrc&&S.lrc.length!==units.length)S.lrc=null;
   $('#sTitle').textContent=S.title||'Sem nome';
   $('#setup').classList.remove('show');$('#stage').classList.add('show');
   render();updLead();
   $('#sheet').scrollTop=0;
   save();
+  setStatus('Carregando a música…');
   await makePlayer();
-  if(P)P.rate(1);
+  curRate=1;if(P)P.rate(1);
   document.querySelectorAll('[data-r]').forEach(b=>b.classList.toggle('on',b.dataset.r==='1'));
+  if(S.lrc)setStatus('Tempo real: '+S.lrcInfo+'. Dê play.');
+  else autoSync();
 }
 function updLead(){$('#lVal').textContent=S.lead.toFixed(1).replace('.',',')+' s'}
 
@@ -353,20 +440,26 @@ $('#backBtn').onclick=()=>{if(P)P.pause();save();$('#stage').classList.remove('s
 $('#vidBtn').onclick=()=>$('#top').classList.toggle('mini');
 $('#playBtn').onclick=()=>{if(!P)return;P.playing()?P.pause():P.play();setTimeout(updPlay,200)};
 function anchor(i){
-  const t=Math.max(0,P.time()-.1);
+  const t=Math.max(0,nowTime()-.15);
+  if(S.lrc&&S.lrc[i]!=null&&S.times[i]==null){
+    S.off=+(t-S.lrc[i]).toFixed(2);hist.push({off:true});save();eff=null;curIdx=-2;follow=0;
+    return toast('Sincronizado: tudo '+(S.off>=0?'atrasado ':'adiantado ')+Math.abs(S.off).toFixed(1)+' s');
+  }
   S.times.forEach((x,j)=>{if(x!=null&&((j<i&&x>=t)||(j>i&&x<=t)))S.times[j]=null});
   S.times[i]=t;hist.push(i);save();eff=null;curIdx=-2;follow=0;
   toast('Ajustado: linha '+(i+1)+' em '+fmt(t));
 }
-$('#undoBtn').onclick=()=>{const i=hist.pop();if(i==null)return toast('Nada pra desfazer');S.times[i]=null;save();eff=null;curIdx=-2};
+$('#findBtn').onclick=()=>{const r=$('#findRow');r.hidden=!r.hidden;if(!r.hidden){$('#findQ').value=S.lrcInfo||cleanTitle(S.title);$('#findQ').focus()}};
+$('#findRow').onsubmit=e=>{e.preventDefault();const q=$('#findQ').value.trim();if(!q)return;$('#findRow').hidden=true;S.lrc=null;S.off=0;autoSync(q)};
+$('#undoBtn').onclick=()=>{const i=hist.pop();if(i==null)return toast('Nada pra desfazer');if(i.off)S.off=0;else S.times[i]=null;save();eff=null;curIdx=-2};
 $('#clearBtn').onclick=e=>{
   if(!e.target.dataset.sure){e.target.dataset.sure=1;e.target.textContent='Certeza?';setTimeout(()=>{delete e.target.dataset.sure;e.target.textContent='Zerar ajustes'},3000);return}
-  S.times=Array(units.length).fill(null);hist=[];save();eff=null;curIdx=-2;
+  S.times=Array(units.length).fill(null);S.off=0;hist=[];save();eff=null;curIdx=-2;
   e.target.textContent='Zerar ajustes';delete e.target.dataset.sure;
 };
 $('#sheet').onclick=e=>{const u=e.target.closest('.u');if(!u||!P)return;anchor(+u.dataset.i)};
 ['wheel','touchmove'].forEach(ev=>$('#sheet').addEventListener(ev,()=>{follow=Date.now()+2500},{passive:true}));
-document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{if(!P)return;P.rate(+b.dataset.r);document.querySelectorAll('[data-r]').forEach(x=>x.classList.toggle('on',x===b))});
+document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{if(!P)return;curRate=+b.dataset.r;P.rate(curRate);document.querySelectorAll('[data-r]').forEach(x=>x.classList.toggle('on',x===b))});
 const tr=d=>{S.tr=((S.tr+d)%12+12)%12;if(S.tr>6)S.tr-=12;render();save();toast(S.tr?'Tom: '+(S.tr>0?'+':'')+S.tr/2+' tom':'Tom original')};
 $('#tUp').onclick=()=>tr(1);$('#tDown').onclick=()=>tr(-1);
 $('#aUp').onclick=()=>{S.size=Math.min(30,S.size+1);$('#sheet').style.setProperty('--fs',S.size+'px');save()};
