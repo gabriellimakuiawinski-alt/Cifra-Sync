@@ -51,6 +51,7 @@ textarea{min-height:260px;font-family:"JetBrains Mono",monospace;font-size:14px;
 .u .ln{display:block}
 .u .c{color:var(--ch);font-weight:700}
 .u .h{color:var(--acc);font-weight:700}
+.u .tb{line-height:1.15;display:inline-block}
 .u .tm{float:right;font-size:11px;color:var(--mute);font-family:Outfit,sans-serif;margin-left:12px}
 .u.fix .tm{color:var(--acc);font-weight:700}
 .gap{height:calc(var(--fs)*1)}
@@ -142,6 +143,9 @@ const trChord=(c,s)=>s?c.replace(/[A-G](#|b)?/g,m=>trNote(m,s)):c;
 
 function classify(line){
   if(!line.trim())return{type:'blank'};
+  if(/^\s*(parte|part)\s*\d+\s*(de|of|\/)\s*\d+\s*:?\s*$/i.test(line))return{type:'head',text:line};
+  const dash=(line.match(/[-–]/g)||[]).length;
+  if(/\|/.test(line)&&dash>=line.trim().length*.35)return{type:'tab',text:line};
   const pm=line.match(/^(\s*\[[^\]]*\]\s*|\s*[A-Za-zÀ-ú0-9 ]{2,18}:\s*)/);
   const pre=pm?pm[0]:'';const rest=line.slice(pre.length);
   const toks=[];rest.replace(/\S+/g,(m,i)=>{toks.push({t:m,i:i+pre.length})});
@@ -155,6 +159,7 @@ function parse(text){
   const close=()=>{if(pend.length){units.push({lines:pend});pend=[]}};
   for(const raw of text.replace(/\t/g,'    ').split(/\r?\n/)){
     const c=classify(raw.replace(/\s+$/,''));
+    if(c.type!=='tab'&&c.type!=='blank'&&pend.some(l=>l.type==='tab'))close();
     if(c.type==='blank'){
       if(pend.some(l=>l.type!=='head'))close();
       if(units.length&&!units[units.length-1].gap&&!pend.length)units[units.length-1].gap=true;
@@ -183,9 +188,10 @@ let S=null,units=[],els=[],P=null,follow=0,curIdx=-1,eff=null,W=[],hist=[],lastT
 function save(){if(!S)return;const db=load();db[S.id]=S;store(db)}
 function weights(){
   W=units.map(u=>{
-    let L=0,C=0;
-    for(const l of u.lines){if(l.type==='lyric')L+=l.text.trim().length;if(l.type==='chord')C+=l.toks.filter(k=>CH.test(k.t)).length}
-    return L?1.2+L/22:1+C*.6;
+    let L=0,C=0,T=0;
+    for(const l of u.lines){if(l.type==='lyric')L+=l.text.trim().length;if(l.type==='chord')C+=l.toks.filter(k=>CH.test(k.t)).length;if(l.type==='tab')T=Math.max(T,l.text.trim().length)}
+    if(T)return 1+T/14;
+    return L?1.2+L/22:.5+C*1.2;
   });
 }
 /* tempos estimados: espalha as linhas pela duração da música, usando os ajustes como âncoras */
@@ -207,7 +213,7 @@ function computeEff(){
 function render(){
   const sh=$('#sheet');
   sh.innerHTML=units.map((u,i)=>{
-    const body=u.lines.map(l=>'<span class="ln">'+(l.type==='chord'?chordLine(l,S.tr):l.type==='head'?'<span class="h">'+esc(l.text)+'</span>':esc(l.text||' '))+'</span>').join('');
+    const body=u.lines.map(l=>'<span class="ln">'+(l.type==='chord'?chordLine(l,S.tr):l.type==='head'?'<span class="h">'+esc(l.text)+'</span>':l.type==='tab'?'<span class="tb">'+esc(l.text)+'</span>':esc(l.text||' '))+'</span>').join('');
     return '<div class="u" data-i="'+i+'"><span class="tm"></span>'+body+'</div>'+(u.gap?'<div class="gap"></div>':'');
   }).join('');
   els=[...sh.querySelectorAll('.u')];
