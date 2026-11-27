@@ -52,7 +52,7 @@ textarea{min-height:260px;font-family:"JetBrains Mono",monospace;font-size:14px;
 .u .c{color:var(--ch);font-weight:700}
 .u .h{color:var(--acc);font-weight:700}
 .u .tm{float:right;font-size:11px;color:var(--mute);font-family:Outfit,sans-serif;margin-left:12px}
-.u.unset .tm{color:var(--ch)}
+.u.fix .tm{color:var(--acc);font-weight:700}
 .gap{height:calc(var(--fs)*1)}
 #bar2{flex:none;background:var(--panel);border-top:1px solid var(--line);padding:8px max(3vw,10px) max(8px,env(safe-area-inset-bottom));display:grid;gap:8px}
 #markBtn{width:100%;min-height:64px;font-size:19px}
@@ -70,7 +70,7 @@ textarea{min-height:260px;font-family:"JetBrains Mono",monospace;font-size:14px;
 <section id="setup" class="screen show">
  <div class="wrap">
   <h1>Cifra no tempo</h1>
-  <p class="sub">Cole o link da música e a cifra. Você marca o tempo das linhas uma vez, e depois a cifra rola sozinha junto com a música.</p>
+  <p class="sub">Cole o link da música e a cifra. Dê play e a cifra desce sozinha no tempo da música. Se ela sair do tempo, um toque na linha certa ajusta.</p>
   <div>
    <label for="fTitle">Nome da música</label>
    <input type="text" id="fTitle" placeholder="Ex.: Minha música preferida">
@@ -104,14 +104,12 @@ textarea{min-height:260px;font-family:"JetBrains Mono",monospace;font-size:14px;
  <div id="sheet"></div>
  <div id="bar2">
   <div class="row" style="flex-wrap:nowrap">
-   <button id="playBtn" style="flex:none;min-width:64px">▶</button>
-   <button id="markBtn" class="pri">Marcar linha</button>
+   <button id="playBtn" class="pri" style="flex:none;min-width:72px;font-size:20px">▶</button>
+   <div id="modeHelp" style="flex:1;text-align:left">A cifra desce sozinha no tempo da música. Se adiantar ou atrasar, toque na linha que está sendo cantada: dali pra frente ela se ajusta.</div>
   </div>
-  <div id="modeHelp"></div>
   <div class="tools">
-   <button id="modeBtn">Modo: marcar</button>
-   <button id="undoBtn">Desfazer</button>
-   <button id="clearBtn">Zerar tempos</button>
+   <button id="undoBtn">Desfazer ajuste</button>
+   <button id="clearBtn">Zerar ajustes</button>
    <span class="lab">Velocidade</span><button data-r=".5">0,5×</button><button data-r=".75">0,75×</button><button data-r="1" class="on">1×</button>
    <span class="lab">Tom</span><button id="tDown">−½</button><button id="tUp">+½</button>
    <span class="lab">Letra</span><button id="aDown">A−</button><button id="aUp">A+</button>
@@ -180,32 +178,41 @@ function chordLine(c,s){
 }
 
 /* ---------- estado ---------- */
-let S=null,units=[],els=[],mode='mark',markIdx=0,P=null,follow=0,curIdx=-1;
+let S=null,units=[],els=[],P=null,follow=0,curIdx=-1,eff=null,W=[],hist=[],lastT=-1;
 
 function save(){if(!S)return;const db=load();db[S.id]=S;store(db)}
+function weights(){
+  W=units.map(u=>{
+    let L=0,C=0;
+    for(const l of u.lines){if(l.type==='lyric')L+=l.text.trim().length;if(l.type==='chord')C+=l.toks.filter(k=>CH.test(k.t)).length}
+    return L?1.2+L/22:1+C*.6;
+  });
+}
+/* tempos estimados: espalha as linhas pela duração da música, usando os ajustes como âncoras */
+function computeEff(){
+  const D=P&&P.duration?P.duration():0;if(!(D>0))return false;
+  const n=units.length;eff=Array(n+1).fill(0);
+  const A=[];S.times.forEach((t,i)=>{if(t!=null)A.push([i,t])});
+  if(!A.length||A[0][0]!==0)A.unshift([0,0]);
+  const last=A[A.length-1];A.push([n,Math.max(last[1]+(n-last[0])*2,D*.97)]);
+  for(let p=0;p<A.length-1;p++){
+    const[a,ta]=A[p];let[b,tb]=A[p+1];if(tb<=ta)tb=ta+(b-a)*2;
+    let tot=0;for(let k=a;k<b;k++)tot+=W[k];
+    let acc=0;for(let k=a;k<b;k++){eff[k]=ta+(tb-ta)*acc/(tot||1);acc+=W[k]}
+    eff[b]=tb;
+  }
+  els.forEach((e,i)=>{const fix=S.times[i]!=null;e.classList.toggle('fix',fix);e.querySelector('.tm').textContent=(fix?'• ':'~')+fmt(eff[i])});
+  return true;
+}
 function render(){
   const sh=$('#sheet');
   sh.innerHTML=units.map((u,i)=>{
-    const t=S.times[i];
     const body=u.lines.map(l=>'<span class="ln">'+(l.type==='chord'?chordLine(l,S.tr):l.type==='head'?'<span class="h">'+esc(l.text)+'</span>':esc(l.text||' '))+'</span>').join('');
-    return '<div class="u'+(t==null?' unset':'')+'" data-i="'+i+'"><span class="tm">'+(t==null?'—':fmt(t))+'</span>'+body+'</div>'+(u.gap?'<div class="gap"></div>':'');
+    return '<div class="u" data-i="'+i+'"><span class="tm"></span>'+body+'</div>'+(u.gap?'<div class="gap"></div>':'');
   }).join('');
   els=[...sh.querySelectorAll('.u')];
   sh.style.setProperty('--fs',S.size+'px');
-  curIdx=-1;
-}
-function updTimes(){els.forEach((e,i)=>{const t=S.times[i];e.classList.toggle('unset',t==null);e.querySelector('.tm').textContent=t==null?'—':fmt(t)})}
-function setMode(m){
-  mode=m;$('#modeBtn').textContent=m==='mark'?'Modo: marcar':'Modo: tocar';
-  $('#markBtn').hidden=m!=='mark';
-  $('#modeHelp').textContent=m==='mark'
-    ?'Dê play e toque em "Marcar linha" no instante em que cada linha começa. Para corrigir uma, toque nela na hora certa.'
-    :'A cifra segue a música. Toque numa linha para pular até ela.';
-  updMark();
-}
-function updMark(){
-  $('#markBtn').textContent=markIdx<units.length?'Marcar linha '+(markIdx+1)+' de '+units.length:'Tudo marcado ✓';
-  $('#markBtn').disabled=markIdx>=units.length;
+  curIdx=-1;eff=null;
 }
 
 /* ---------- player ---------- */
@@ -230,12 +237,12 @@ async function makePlayer(){
     await loadYT();
     let yt;
     await new Promise(res=>{yt=new YT.Player('yt',{videoId:S.src,playerVars:{playsinline:1,rel:0,modestbranding:1},events:{onReady:res,onStateChange:updPlay}})});
-    P={time:()=>yt.getCurrentTime?yt.getCurrentTime():0,playing:()=>yt.getPlayerState&&yt.getPlayerState()===1,
+    P={time:()=>yt.getCurrentTime?yt.getCurrentTime():0,duration:()=>yt.getDuration?yt.getDuration():0,playing:()=>yt.getPlayerState&&yt.getPlayerState()===1,
        play:()=>yt.playVideo(),pause:()=>yt.pauseVideo(),seek:t=>yt.seekTo(Math.max(0,t),true),rate:r=>yt.setPlaybackRate(r),destroy:()=>yt.destroy()};
   }else if(S.kind==='file'&&fileURL){
     aud.src=fileURL;aud.hidden=false;
     aud.onplay=aud.onpause=updPlay;
-    P={time:()=>aud.currentTime,playing:()=>!aud.paused,play:()=>aud.play().catch(()=>{}),pause:()=>aud.pause(),seek:t=>{aud.currentTime=Math.max(0,t)},rate:r=>{aud.playbackRate=r}};
+    P={time:()=>aud.currentTime,duration:()=>isFinite(aud.duration)?aud.duration:0,playing:()=>!aud.paused,play:()=>aud.play().catch(()=>{}),pause:()=>aud.pause(),seek:t=>{aud.currentTime=Math.max(0,t)},rate:r=>{aud.playbackRate=r}};
   }else{
     toast('Escolha de novo o arquivo de áudio desta música.');
   }
@@ -247,22 +254,21 @@ function updPlay(){$('#playBtn').textContent=P&&P.playing()?'❚❚':'▶'}
 function tick(){
   requestAnimationFrame(tick);
   if(!P||!els.length||!$('#stage').classList.contains('show'))return;
-  const now=P.time()+S.lead;
-  let i=-1;for(let k=0;k<units.length;k++){const t=S.times[k];if(t!=null&&t<=now)i=k}
-  if(mode==='mark')i=Math.min(markIdx,units.length-1);
+  if(!eff&&!computeEff())return;
+  const raw=P.time(),now=raw+S.lead,n=units.length;
+  let i=-1;for(let k=0;k<n;k++)if(eff[k]<=now)i=k;
   if(i!==curIdx){
     els.forEach((e,k)=>{e.classList.toggle('cur',k===i);e.classList.toggle('done',i>=0&&k<i)});
     curIdx=i;
   }
-  if(Date.now()<follow)return;
-  const sh=$('#sheet');let y;
-  if(mode==='mark'){const tgt=els[i].offsetTop-sh.clientHeight*.3;sh.scrollTop+=(tgt-sh.scrollTop)*.2;return}
-  if(!P.playing())return;
-  if(i<0){const f=els.find((e,k)=>S.times[k]!=null);if(!f)return;y=els[0].offsetTop}
-  else{
+  const moved=Math.abs(raw-lastT)>.01;lastT=raw;
+  if(!moved||Date.now()<follow)return;
+  const sh=$('#sheet');let y=els[0].offsetTop;
+  if(i>=0){
     y=els[i].offsetTop;
-    let j=-1;for(let k=i+1;k<units.length;k++)if(S.times[k]!=null){j=k;break}
-    if(j>0){const a=S.times[i],b=S.times[j];const f=Math.min(1,Math.max(0,(now-a)/Math.max(.05,b-a)));y+=(els[j].offsetTop-y)*f}
+    const a=eff[i],b=eff[i+1],f=Math.min(1,Math.max(0,(now-a)/Math.max(.05,b-a)));
+    const ny=i+1<n?els[i+1].offsetTop:els[i].offsetTop+els[i].offsetHeight;
+    y+=(ny-y)*f;
   }
   sh.scrollTop=y-sh.clientHeight*.3;
 }
@@ -271,12 +277,11 @@ requestAnimationFrame(tick);
 /* ---------- abrir ---------- */
 async function open(song){
   S=Object.assign({tr:0,size:16,lead:.4,rate:1},song);
-  units=parse(S.text);
+  units=parse(S.text);weights();hist=[];
   if(!S.times||S.times.length!==units.length)S.times=Array(units.length).fill(null);
-  markIdx=S.times.findIndex(t=>t==null);if(markIdx<0)markIdx=units.length;
   $('#sTitle').textContent=S.title||'Sem nome';
   $('#setup').classList.remove('show');$('#stage').classList.add('show');
-  render();setMode(markIdx<units.length?'mark':'play');updLead();
+  render();updLead();
   $('#sheet').scrollTop=0;
   save();
   await makePlayer();
@@ -323,7 +328,7 @@ function renderLib(){
   const db=load();const list=Object.values(db).sort((a,b)=>b.id.localeCompare(a.id));
   $('#libWrap').hidden=!list.length;
   $('#lib').innerHTML=list.map(s=>{const n=s.times?s.times.filter(t=>t!=null).length:0;const tot=s.times?s.times.length:0;
-    return '<div class="it"><span>'+esc(s.title)+' <small>'+(s.kind==='file'?'· áudio':'· YouTube')+' · '+n+'/'+tot+' marcadas</small></span><button data-o="'+esc(s.id)+'">Abrir</button><button data-d="'+esc(s.id)+'" aria-label="Apagar">✕</button></div>'}).join('');
+    return '<div class="it"><span>'+esc(s.title)+' <small>'+(s.kind==='file'?'· áudio':'· YouTube')+' · '+n+' ajustes</small></span><button data-o="'+esc(s.id)+'">Abrir</button><button data-d="'+esc(s.id)+'" aria-label="Apagar">✕</button></div>'}).join('');
 }
 $('#lib').onclick=e=>{
   const o=e.target.dataset.o,d=e.target.dataset.d,db=load();
@@ -341,30 +346,19 @@ $('#lib').onclick=e=>{
 $('#backBtn').onclick=()=>{if(P)P.pause();save();$('#stage').classList.remove('show');$('#setup').classList.add('show');renderLib()};
 $('#vidBtn').onclick=()=>$('#top').classList.toggle('mini');
 $('#playBtn').onclick=()=>{if(!P)return;P.playing()?P.pause():P.play();setTimeout(updPlay,200)};
-function mark(){
-  if(!P||markIdx>=units.length)return;
-  S.times[markIdx]=Math.max(0,P.time()-.05);markIdx++;
-  while(markIdx<units.length&&S.times[markIdx]!=null)markIdx++;
-  updTimes();updMark();save();curIdx=-2;
-  if(markIdx>=units.length){toast('Pronto! Agora é só tocar.');setMode('play')}
+function anchor(i){
+  const t=Math.max(0,P.time()-.1);
+  S.times.forEach((x,j)=>{if(x!=null&&((j<i&&x>=t)||(j>i&&x<=t)))S.times[j]=null});
+  S.times[i]=t;hist.push(i);save();eff=null;curIdx=-2;follow=0;
+  toast('Ajustado: linha '+(i+1)+' em '+fmt(t));
 }
-$('#markBtn').onclick=mark;
-$('#undoBtn').onclick=()=>{
-  let k=markIdx-1;while(k>=0&&S.times[k]==null)k--;if(k<0)return;
-  S.times[k]=null;markIdx=k;if(mode!=='mark')setMode('mark');
-  updTimes();updMark();save();curIdx=-2;if(P)P.seek(Math.max(0,(S.times[k-1]??0)-1));
-};
+$('#undoBtn').onclick=()=>{const i=hist.pop();if(i==null)return toast('Nada pra desfazer');S.times[i]=null;save();eff=null;curIdx=-2};
 $('#clearBtn').onclick=e=>{
-  if(!e.target.dataset.sure){e.target.dataset.sure=1;e.target.textContent='Certeza?';setTimeout(()=>{delete e.target.dataset.sure;e.target.textContent='Zerar tempos'},3000);return}
-  S.times=Array(units.length).fill(null);markIdx=0;updTimes();setMode('mark');save();if(P){P.seek(0);P.pause()}
-  e.target.textContent='Zerar tempos';delete e.target.dataset.sure;
+  if(!e.target.dataset.sure){e.target.dataset.sure=1;e.target.textContent='Certeza?';setTimeout(()=>{delete e.target.dataset.sure;e.target.textContent='Zerar ajustes'},3000);return}
+  S.times=Array(units.length).fill(null);hist=[];save();eff=null;curIdx=-2;
+  e.target.textContent='Zerar ajustes';delete e.target.dataset.sure;
 };
-$('#modeBtn').onclick=()=>setMode(mode==='mark'?'play':'mark');
-$('#sheet').onclick=e=>{
-  const u=e.target.closest('.u');if(!u||!P)return;const i=+u.dataset.i;
-  if(mode==='mark'){S.times[i]=Math.max(0,P.time()-.05);if(i===markIdx){markIdx++;while(markIdx<units.length&&S.times[markIdx]!=null)markIdx++}updTimes();updMark();save();toast('Linha '+(i+1)+' marcada em '+fmt(S.times[i]));curIdx=-2}
-  else if(S.times[i]!=null){P.seek(S.times[i]-S.lead-.3);P.play();follow=0}
-};
+$('#sheet').onclick=e=>{const u=e.target.closest('.u');if(!u||!P)return;anchor(+u.dataset.i)};
 ['wheel','touchmove'].forEach(ev=>$('#sheet').addEventListener(ev,()=>{follow=Date.now()+2500},{passive:true}));
 document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{if(!P)return;P.rate(+b.dataset.r);document.querySelectorAll('[data-r]').forEach(x=>x.classList.toggle('on',x===b))});
 const tr=d=>{S.tr=((S.tr+d)%12+12)%12;if(S.tr>6)S.tr-=12;render();save();toast(S.tr?'Tom: '+(S.tr>0?'+':'')+S.tr/2+' tom':'Tom original')};
@@ -376,7 +370,7 @@ $('#lDown').onclick=()=>{S.lead=Math.max(0,+(S.lead-.1).toFixed(1));updLead();sa
 $('#copyBtn').onclick=()=>{navigator.clipboard.writeText(JSON.stringify(S)).then(()=>toast('Backup copiado')).catch(()=>toast('Não deu pra copiar aqui'))};
 document.addEventListener('keydown',e=>{
   if(!$('#stage').classList.contains('show')||/INPUT|TEXTAREA/.test(e.target.tagName))return;
-  if(e.code==='Space'){e.preventDefault();mode==='mark'?mark():$('#playBtn').click()}
+  if(e.code==='Space'){e.preventDefault();$('#playBtn').click()}
   if(e.key==='Backspace')$('#undoBtn').click();
 });
 renderLib();
